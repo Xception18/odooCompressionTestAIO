@@ -257,7 +257,7 @@
         "min": 528.0,
         "max": 643.0
       },
-      "mean": 585.0,
+      "mean": 565,
       "same_docket_adjust_up": {
         "min": 5.0,
         "max": 15.0
@@ -267,15 +267,15 @@
         "max": -15.0
       },
       "diff_docket_adjust_up": {
-        "min": 40.0,
-        "max": 57.0
+        "min": 55,
+        "max": 70
       },
       "diff_docket_adjust_down": {
-        "min": -40.0,
-        "max": -57.0
+        "min": -60,
+        "max": -40
       },
-      "range_min": 530.0,
-      "range_max": 650.0
+      "range_min": 500,
+      "range_max": 650
     }
   },
   "Fc-25": {
@@ -741,6 +741,37 @@
       },
       "range_min": 0.0,
       "range_max": 0.0
+    }
+  },
+  "K-150": {
+    "umur_7": {
+      "min": 146.0,
+      "max": 154.0
+    },
+    "umur_28": {
+      "initial": {
+        "min": 220.0,
+        "max": 237.0
+      },
+      "mean": 228.0,
+      "same_docket_adjust_up": {
+        "min": 2.0,
+        "max": 5.0
+      },
+      "same_docket_adjust_down": {
+        "min": -2.0,
+        "max": -5.0
+      },
+      "diff_docket_adjust_up": {
+        "min": 6.0,
+        "max": 8.0
+      },
+      "diff_docket_adjust_down": {
+        "min": -6.0,
+        "max": -8.0
+      },
+      "range_min": 220.0,
+      "range_max": 237.0
     }
   }
 }
