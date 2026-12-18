@@ -50,9 +50,7 @@ daemonSync.log
 aplikasiAlatUji.log
 
 # Excel test data and reports (sensitive business data)
-Data Input Pengujian/**
-Data Input Pengujian/data.xlsx
-Rencana/RENCANA.xlsx
+Data Input Pengujian/**/*.xlsx
 Rencana/Lap. Rencana Test/**
 Rencana/MONITORING TES HARIAN - UPDATED.xlsx
 Rencana/MUTBAH PTB 12 2026.xlsx
