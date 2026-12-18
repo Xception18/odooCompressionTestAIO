@@ -51,6 +51,8 @@ aplikasiAlatUji.log
 
 # Excel test data and reports (sensitive business data)
 Data Input Pengujian/**/*.xlsx
+Data Input Pengujian/data.xlsx
+Rencana/RENCANA.xlsx
 Rencana/Lap. Rencana Test/**
 Rencana/MONITORING TES HARIAN - UPDATED.xlsx
 Rencana/MUTBAH PTB 12 2026.xlsx
