@@ -3,8 +3,9 @@ import os, sys, time, logging, re
 from pathlib import Path
 try:
     # pyrefly: ignore [missing-import]
-    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, Error as PlaywrightError
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, Error as PlaywrightError, expect
 except ImportError:  # pragma: no cover
+    expect = None  # type: ignore[assignment]
     PlaywrightTimeoutError = TimeoutError  # type: ignore[assignment,misc]
     PlaywrightError = Exception  # type: ignore[assignment,misc]
 
@@ -15,6 +16,9 @@ from modules.playwright_helpers import (
     wait_for_loading_overlay_to_disappear,
     is_click_intercepted_error,
     fill_field,
+    select_docket,
+    verify_fields_filled,
+    FieldFillError,
     handle_duplicate_docket_error,
     quick_delete_excess_rows,
     no_record_found,
@@ -117,6 +121,8 @@ def fill_proyek_form(driver: BrowserWrapper, row_data=None):
     tgl_field.wait_for(state="visible")
     tgl_field.fill("")
     tgl_field.fill(tgl_mulai_prod)
+    tgl_field.evaluate("el => el.blur()")
+    expect(tgl_field).not_to_have_value("", timeout=3000)
 
 
 def fill_docket_form(driver: BrowserWrapper, row_data=None):
@@ -127,50 +133,10 @@ def fill_docket_form(driver: BrowserWrapper, row_data=None):
     no_docket = str(row_data.iloc[1]) if len(row_data) > 1 else "None"
     logger.info(f"Filling No. Docket field with: {no_docket}")
 
-    no_docket_field = page.locator("#rel_docket_0")
-    no_docket_field.wait_for(state="visible")
-    no_docket_field.scroll_into_view_if_needed()
-    no_docket_field.click()
-    no_docket_field.fill("")
-    no_docket_field.fill(no_docket)
-
-    try:
-        no_record_found(driver, no_docket)
-        # Check if autocomplete item with exact text exists
-        xpath = f"//li[contains(@class, 'o-autocomplete--dropdown-item')]//a[contains(@class, 'ui-menu-item-wrapper') and normalize-space()='{no_docket}']"
-        try:
-            element = page.locator(f"xpath={xpath}")
-            element.wait_for(state="visible")
-            found = element.count() > 0 and element.is_visible()
-        except PlaywrightTimeoutError:
-            found = False
-
-        if found:
-            logger.info(f"Found {no_docket} in autocomplete dropdown")
-            docket_link = page.locator("#rel_docket_0_0_0")
-            docket_link.wait_for(state="visible", timeout=500)
-            docket_link.click()
-            handle_duplicate_docket_error(driver)
-            logger.info(f"Successfully clicked on {no_docket} from autocomplete dropdown")
-        else:
-            logger.info(f"Element with text '{no_docket}' not found in autocomplete dropdown")
-            logger.info("Using 'Search more...' option as fallback")
-            search_more = page.locator("#rel_docket_0_0_1")
-            search_more.wait_for(state="visible", timeout=500)
-            search_more.click()
-            selector = "tr.o_data_row td.o_data_cell"
-            row = page.locator(selector).first
-            row.wait_for(state="visible")
-            row.click()
-            handle_duplicate_docket_error(driver)
-
-    except (DuplicateDocketException, NoRecordFoundException):
-        raise
-    except Exception as e:
-        logger.error(f"Error in docket selection: {str(e)}")
+    select_docket(driver, no_docket)  # isi, pilih item yang cocok, verifikasi, handle duplicate/no-record
 
     # Fill remaining fields using Excel data
-    time.sleep(0.5)
+    wait_for_loading_overlay_to_disappear(driver)
     slump_value = str(row_data.iloc[6]) if len(row_data) > 6 else "12"  # Column 7 (index 6)
 
     # Extract number after "Slump" dynamically
@@ -197,6 +163,7 @@ def fill_docket_form(driver: BrowserWrapper, row_data=None):
     date_sample_field.click()
     date_sample_field.fill(jam_sample)
     page.keyboard.press("Tab")
+    expect(date_sample_field).not_to_have_value("", timeout=3000)
 
     # Format HH:MM for jam_sample_0
     jam_to_input = jam_sample
@@ -216,13 +183,205 @@ def fill_docket_form(driver: BrowserWrapper, row_data=None):
     for field_id, value, field_name in form_fields:
         fill_field(driver, field_id, value, field_name)
 
+    # Cek akhir: onchange Odoo yang telat bisa mengosongkan field yang sudah terisi
+    wait_for_loading_overlay_to_disappear(driver)
+    verify_fields_filled(driver, form_fields)
+
+
+# ---------------------------------------------------------------------------
+# Helper pengisian cell tabel Odoo (benda_uji_ids)
+# ---------------------------------------------------------------------------
+ROW_SELECTOR = "div[name='benda_uji_ids'] table.o_list_table tbody tr.o_data_row"
+DROPDOWN_ITEM = (
+    "li.o-autocomplete--dropdown-item:not(.o_m2o_dropdown_option), "
+    "ul.ui-autocomplete li.ui-menu-item:not(.o_m2o_dropdown_option)"
+)
+REQUIRED_CELLS = ("nomor_urut", "kode_benda_uji", "benda_uji_id", "bentuk_benda_uji", "tempat_pengetesan")
+EXPECTED_ROWS = 4
+
+
+def _norm(text):
+    return re.sub(r"\s+", " ", str(text if text is not None else "")).strip()
+
+
+def _exact_re(value):
+    return re.compile(rf"^\s*{re.escape(_norm(value))}\s*$", re.I)
+
+
+def _token_re(value):
+    # "7" cocok dengan "7 Hari" tetapi TIDAK cocok dengan "17" atau "27 Hari"
+    return re.compile(rf"(?<![\w.]){re.escape(_norm(value))}(?![\w.])", re.I)
+
+
+def _pattern_for(value, field_type):
+    return _exact_re(value) if field_type == "input" else _token_re(value)
+
+
+def _get_cell(row, field_name):
+    return row.locator(f"td[name='{field_name}'], td[data-name='{field_name}']").first
+
+
+def read_cell_value(cell):
+    """Baca nilai cell, baik saat baris mode edit (input/select) maupun mode baca (teks)."""
+    if cell.count() == 0:
+        return ""
+    inp = cell.locator("input, textarea")
+    if inp.count():
+        return _norm(inp.first.input_value())
+    sel = cell.locator("select")
+    if sel.count():
+        return _norm(sel.first.evaluate(
+            "el => el.selectedIndex >= 0 ? el.options[el.selectedIndex].text : ''"))
+    return _norm(cell.inner_text())
+
+
+def _wait_cell_value(cell, pattern, timeout_ms=4000):
+    """Tunggu sampai nilai cell BENAR-BENAR sesuai (bukan sekadar sleep)."""
+    deadline = time.monotonic() + timeout_ms / 1000
+    actual = ""
+    while time.monotonic() < deadline:
+        try:
+            actual = read_cell_value(cell)
+        except PlaywrightError:
+            actual = ""  # DOM sedang di-render ulang oleh OWL, coba lagi
+        if actual and pattern.search(actual):
+            return actual
+        time.sleep(0.15)
+    raise ValueError(f"nilai cell '{actual}' tidak cocok dengan '{pattern.pattern}'")
+
+
+def _activate_cell(cell, widget_selector):
+    """Pastikan cell dalam mode edit. Klik hanya jika widget belum tampil
+    (mengurangi klik ganda yang memicu render ulang)."""
+    widget = cell.locator(widget_selector).first
+    if not (widget.count() and widget.is_visible()):
+        cell.click()
+    widget.wait_for(state="visible", timeout=5000)
+    return widget
+
+
+def _fill_input(cell, value):
+    inp = _activate_cell(cell, "input, textarea")
+    inp.fill(value)
+    expect(inp).to_have_value(value, timeout=3000)   # pastikan isi benar sebelum commit
+    inp.press("Tab")                                  # commit ke Odoo
+    _wait_cell_value(cell, _exact_re(value))          # pastikan tidak di-reset setelah commit
+
+
+def _wait_dropdown_item(page, value, timeout_ms=6000):
+    items = page.locator(DROPDOWN_ITEM).filter(
+        has_not_text=re.compile(r"^\s*(Search|Create|Start typing)", re.I))
+    deadline = time.monotonic() + timeout_ms / 1000
+    while time.monotonic() < deadline:
+        for pat in (_exact_re(value), _token_re(value)):   # prioritas: persis, lalu token utuh
+            cand = items.filter(has_text=pat)
+            if cand.count() > 0:
+                return cand.first
+        time.sleep(0.15)
+    raise ValueError(f"opsi '{value}' tidak muncul di dropdown. Yang tampil: {items.all_inner_texts()}")
+
+
+def _fill_autocomplete(page, cell, value, slow=False):
+    inp = _activate_cell(cell, "input")
+    if slow:  # percobaan ulang: ketik per karakter agar debounce Odoo pasti terpicu
+        inp.fill("")
+        inp.press_sequentially(value, delay=80)
+    else:
+        inp.fill(value)
+    _wait_dropdown_item(page, value).click()          # klik item yang COCOK, bukan Enter buta
+    _wait_cell_value(cell, _token_re(value))          # pastikan many2one benar-benar terisi
+
+
+def _fill_select(cell, value):
+    sel = _activate_cell(cell, "select")              # DI DALAM cell, bukan select pertama di halaman
+    options = sel.evaluate(
+        "el => Array.from(el.options).map(o => ({value: o.value, text: o.text.trim()}))")
+    v = value.lower()
+    match = (
+        next((o for o in options if o["text"].lower() == v), None)
+        or next((o for o in options if v in o["text"].lower()), None)
+        or next((o for o in options if v in o["value"].lower()), None)
+    )
+    if not match:
+        raise ValueError(f"opsi '{value}' tidak ada. Tersedia: {[o['text'] for o in options]}")
+    sel.select_option(value=match["value"])
+    _wait_cell_value(cell, _exact_re(match["text"]))
+
+
+def fill_cell(page, row, field_name, value, field_type="input", retries=3):
+    """Isi satu cell, verifikasi hasilnya, ulangi jika gagal, dan RAISE jika tetap gagal."""
+    value = _norm(value)
+    if value.lower() in ("", "nan", "none", "nat"):
+        raise FieldFillError(f"Nilai untuk '{field_name}' kosong/NaN. Cek data Excel.")
+    cell = _get_cell(row, field_name)
+    last_error = None
+    for attempt in range(1, retries + 1):
+        try:
+            if field_type == "select":
+                _fill_select(cell, value)
+            elif field_type == "autocomplete":
+                _fill_autocomplete(page, cell, value, slow=attempt > 1)
+            else:
+                _fill_input(cell, value)
+            return
+        except (PlaywrightError, AssertionError, ValueError) as e:
+            last_error = e
+            logger.warning(f"[{field_name}] percobaan {attempt}/{retries} gagal: {str(e).splitlines()[0]}")
+            page.wait_for_timeout(400 * attempt)
+    raise FieldFillError(f"Cell '{field_name}' gagal diisi '{value}' setelah {retries} percobaan: {last_error}")
+
+
+def _verify_row(row, plan, no_urut):
+    """Cek ulang seluruh cell di baris setelah selesai diisi."""
+    bad = []
+    for field_name, value, field_type in plan:
+        actual = read_cell_value(_get_cell(row, field_name))
+        if not actual or not _pattern_for(value, field_type).search(actual):
+            bad.append(f"{field_name}: diharapkan '{_norm(value)}', terbaca '{actual}'")
+    if row.locator(".o_field_invalid").count():
+        bad.append("ada field bertanda invalid (merah)")
+    if bad:
+        raise FieldFillError(f"Baris {no_urut} tidak valid -> " + "; ".join(bad))
+
+
+def wait_rows_stable(page, selector=ROW_SELECTOR, stable_ms=800, timeout_ms=8000):
+    """Tunggu jumlah baris tidak berubah (onchange docket Odoo bisa menambah baris belakangan)."""
+    deadline = time.monotonic() + timeout_ms / 1000
+    last, since = -1, time.monotonic()
+    while time.monotonic() < deadline:
+        n = page.locator(selector).count()
+        if n != last:
+            last, since = n, time.monotonic()
+        elif (time.monotonic() - since) * 1000 >= stable_ms:
+            return n
+        time.sleep(0.1)
+    return last
+
+
+def verify_table_not_blank(driver: BrowserWrapper):
+    """Gerbang terakhir sebelum Save: tidak boleh ada cell wajib yang blank."""
+    page = driver.page
+    rows = page.locator(ROW_SELECTOR)
+    n = rows.count()
+    if n < EXPECTED_ROWS:
+        raise FieldFillError(f"Tabel benda uji hanya punya {n} baris (seharusnya {EXPECTED_ROWS}).")
+    blanks = [
+        f"baris {i + 1}: {name}"
+        for i in range(n)
+        for name in REQUIRED_CELLS
+        if not read_cell_value(_get_cell(rows.nth(i), name))
+    ]
+    invalid = page.locator("div[name='benda_uji_ids'] .o_field_invalid").count()
+    if blanks or invalid:
+        raise FieldFillError(f"Cell blank/invalid sebelum Save -> {blanks} (invalid={invalid})")
+
 
 def data_to_input(driver: BrowserWrapper, no_urut, row_data, is_first_row=False, stop_event=None):
     """Input data to the table row using Excel data with robust selectors"""
     page = driver.page
     kode_benda_uji = str(row_data.iloc[2]) if len(row_data) > 2 else f" Isi Kode Benda Uji - {no_urut}"
     _mutu_benda_uji = str(row_data.iloc[5]) if len(row_data) > 5 else ""
-    
+
     # Determine rencana_umur_test based on conditions
     if "CTB" in _mutu_benda_uji:
         rencana_umur_test = "7"
@@ -230,72 +389,36 @@ def data_to_input(driver: BrowserWrapper, no_urut, row_data, is_first_row=False,
         rencana_umur_test = "7" if no_urut in [1, 2] else "14"
     else:
         rencana_umur_test = "7" if no_urut in [1, 2] else "28"
-    
+
     bentuk_benda_uji = "Beam 15 x 15 x 60 cm" if any(m in _mutu_benda_uji for m in ["Fs-35", "Fs-38", "Fs-41", "Fs-45"]) else "Silinder 15 x 30 cm"
     logger.info(f"Input Row {no_urut} on data table...")
-    time.sleep(1)
+    wait_for_loading_overlay_to_disappear(driver)
 
-    # 1. FIND THE TARGET ROW
-    row_selector = "div[name='benda_uji_ids'] table.o_list_table tbody tr.o_data_row"
-    rows = page.locator(row_selector)
-
-    if rows.count() == 0:
-        logger.error("No rows found in benda_uji_ids table.")
-        return
-
-    # Select target row based on index
+    # 1. FIND THE TARGET ROW (strict: tidak ada fallback diam-diam ke baris terakhir)
+    rows = page.locator(ROW_SELECTOR)
     idx = 0 if is_first_row else (no_urut - 1)
-    count = rows.count()
-    target_row = rows.nth(idx) if count > idx else rows.last
-
+    target_row = rows.nth(idx)
+    try:
+        target_row.wait_for(state="visible", timeout=10000)
+    except PlaywrightTimeoutError:
+        raise FieldFillError(f"Baris ke-{idx + 1} tidak ditemukan di benda_uji_ids (jumlah baris: {rows.count()})")
     target_row.scroll_into_view_if_needed()
-    target_row.click()
+    # Tidak ada target_row.click(): klik cell di fill_cell() sudah mengaktifkan mode edit,
+    # dan klik ganda memicu render ulang OWL yang membuat isian hilang.
 
-    def fill_row_field(field_name, value, field_type='input'):
-        try:
-            cell_xpath = f"xpath=.//td[@name='{field_name}' or @data-name='{field_name}']"
-            cell = target_row.locator(cell_xpath)
-            cell.click()
+    # 2. FILL DATA (setiap cell diverifikasi; gagal = exception, bukan log lalu lanjut)
+    plan = [
+        ("nomor_urut", no_urut, "input"),
+        ("kode_benda_uji", kode_benda_uji, "input"),
+        ("benda_uji_id", rencana_umur_test, "autocomplete"),
+        ("bentuk_benda_uji", bentuk_benda_uji, "autocomplete"),
+        ("tempat_pengetesan", "Internal", "select"),
+    ]
+    for field_name, value, field_type in plan:
+        fill_cell(page, target_row, field_name, value, field_type)
 
-            if field_type == 'select':
-                # Odoo Selection field
-                select_el = page.locator("select").first
-                select_el.wait_for(state="visible")
-                try:
-                    select_el.select_option(label=value)
-                except Exception:
-                    # Fallback: try select by value substring
-                    options = select_el.evaluate("el => Array.from(el.options).map(o => ({value: o.value, text: o.text}))")
-                    for opt in options:
-                        if value.lower() in opt['value'].lower():
-                            select_el.select_option(value=opt['value'])
-                            break
-
-            elif field_type == 'autocomplete':
-                # Odoo Many2one field
-                input_el = cell.locator("input").first
-                input_el.fill("")
-                input_el.fill(str(value))
-                time.sleep(0.8)
-                page.keyboard.press("Enter")
-
-            else:  # Standard Input
-                input_el = cell.locator("input").first
-                page.keyboard.press("Control+a")
-                page.keyboard.press("Backspace")
-                input_el.fill(str(value))
-                page.keyboard.press("Tab")
-
-        except Exception as e:
-            logger.error(f"Error filling {field_name}: {e}")
-
-    # 2. FILL DATA
-    fill_row_field("nomor_urut", no_urut)
-    fill_row_field("kode_benda_uji", kode_benda_uji)
-    fill_row_field("benda_uji_id", rencana_umur_test, field_type='autocomplete')
-    fill_row_field("bentuk_benda_uji", bentuk_benda_uji, field_type='autocomplete')
-    fill_row_field("tempat_pengetesan", "Internal", field_type='select')
-    #wait_for_loading_overlay_to_disappear(driver, wait=None)
+    # 3. VERIFIKASI SELURUH BARIS
+    _verify_row(target_row, plan, no_urut)
 
 
 def add_table_rows(driver: BrowserWrapper, row_data=None, stop_event=None):
@@ -303,8 +426,8 @@ def add_table_rows(driver: BrowserWrapper, row_data=None, stop_event=None):
     page = driver.page
     logger.info("Processing table rows...")
 
-    existing_rows = page.locator("div[name='benda_uji_ids'] .o_data_row")
-    existing_count = existing_rows.count()
+    wait_for_loading_overlay_to_disappear(driver)
+    existing_count = wait_rows_stable(page)  # tunggu onchange docket selesai menambah/mengganti baris
     logger.info(f"Found {existing_count} existing rows")
 
     # Delete excess rows if more than 4 exist
@@ -312,8 +435,8 @@ def add_table_rows(driver: BrowserWrapper, row_data=None, stop_event=None):
         logger.info(f"More than 4 rows exist ({existing_count}), deleting excess rows...")
         rows_to_delete = existing_count - 4
         quick_delete_excess_rows(driver, rows_to_delete)
-        time.sleep(1)
-        existing_count = page.locator("div[name='benda_uji_ids'] .o_data_row").count()
+        wait_for_loading_overlay_to_disappear(driver)
+        existing_count = wait_rows_stable(page)
 
     # Get add item link
     try:
@@ -334,9 +457,10 @@ def add_table_rows(driver: BrowserWrapper, row_data=None, stop_event=None):
             if stop_event and stop_event.is_set():
                 return
             logger.info(f"Adding new row {no_urut}...")
-            time.sleep(1)
+            wait_for_loading_overlay_to_disappear(driver)
             add_item_link.click()
-            time.sleep(1)
+            page.locator(ROW_SELECTOR).nth(no_urut - 1).wait_for(state="visible", timeout=8000)
+            wait_for_loading_overlay_to_disappear(driver)
             data_to_input(driver, no_urut, row_data, is_first_row=False, stop_event=stop_event)
     else:
         logger.info("Sufficient rows exist, filling first 4...")
@@ -351,6 +475,8 @@ def save_form(driver: BrowserWrapper):
     """Save the form"""
     page = driver.page
     logger.info("Saving Rencana Benda Uji...")
+    wait_for_loading_overlay_to_disappear(driver)
+    verify_table_not_blank(driver)  # jangan pernah menyimpan form dengan cell blank
     save_button = page.locator(".o_form_button_save")
     save_button.wait_for(state="visible", timeout=10000)
     logger.info("Save button found, clicking...")

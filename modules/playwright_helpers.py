@@ -1,3 +1,4 @@
+import re
 import time
 import logging
 try:
@@ -8,6 +9,10 @@ except ImportError:  # pragma: no cover
 from modules.exceptions import DuplicateDocketException, NoRecordFoundException
 
 logger = logging.getLogger(__name__)
+
+
+class FieldFillError(Exception):
+    """Field/cell Odoo gagal terisi atau gagal terverifikasi setelah semua percobaan."""
 
 
 class BrowserWrapper:
@@ -154,22 +159,37 @@ def _ms(seconds: float) -> int:
     return int(seconds * 1000)
 
 
-def wait_for_loading_overlay_to_disappear(driver: BrowserWrapper):
-    """Wait for blockUI loading overlay to disappear."""
+LOADING_SELECTORS = [
+    "div.blockUI.blockMsg.blockPage",
+    "div.blockUI.blockOverlay",
+    "div.oe_blockui_spin_container",
+]
+
+
+def wait_for_loading_overlay_to_disappear(driver: BrowserWrapper, timeout: float = 15.0):
+    """Tunggu overlay blockUI benar-benar hilang (maks `timeout` detik).
+
+    Versi lama hanya menunggu 500 ms per selector lalu lanjut walau overlay masih tampil,
+    sehingga isian dikirim saat Odoo masih memuat/render ulang dan hasilnya blank.
+    """
     page = driver.page
-    loading_selectors = [
-        "div.blockUI.blockMsg.blockPage",
-        "div.blockUI.blockOverlay",
-        "div.oe_blockui_spin_container",
-    ]
+    deadline = time.monotonic() + timeout
     try:
-        for selector in loading_selectors:
-            try:
-                page.wait_for_selector(selector, state="hidden", timeout=500)
-            except PlaywrightTimeoutError:
-                pass
-        time.sleep(0.5)
-        return True
+        while True:
+            for selector in LOADING_SELECTORS:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    page.wait_for_selector(selector, state="hidden", timeout=_ms(remaining))
+                except PlaywrightTimeoutError:
+                    pass
+            time.sleep(0.5)  # beri waktu overlay berikutnya (RPC lanjutan) untuk muncul
+            if not any(page.locator(sel).first.is_visible() for sel in LOADING_SELECTORS):
+                return True
+            if time.monotonic() >= deadline:
+                logger.warning(f"Loading overlay masih tampil setelah {timeout}s, lanjut dengan risiko")
+                return False
     except Exception as e:
         logger.warning(f"Error waiting for loading overlay: {e}")
         return False
@@ -227,29 +247,170 @@ def no_record_found(driver: BrowserWrapper, no_docket):
         logger.error(f"An unexpected error occurred while checking for modals: {e}")
     
 
-def fill_field(driver: BrowserWrapper, locator: str = "", value="", field_name: str = ""):
-    """Generic function to fill form fields (ID-based)."""
-    page = driver.page
-    logger.info(f"Filling {field_name} field with value: {value}")
+def _values_match(actual, expected):
+    """Cocok jika sama, mengandung, atau sama secara numerik (Odoo bisa memformat 12 -> 12.00)."""
+    a = " ".join(str(actual or "").split())
+    e = " ".join(str(expected or "").split())
+    if not a:
+        return False
+    if a.lower() == e.lower() or e.lower() in a.lower():
+        return True
     try:
-        field = page.locator(f"#{locator}")
-        field.wait_for(state="visible")
-        field.scroll_into_view_if_needed()
-        field.click()
-        field.fill("")
-        time.sleep(0.5)
-        field.fill(str(value))
+        return abs(float(a.replace(",", "")) - float(e.replace(",", ""))) < 1e-9
+    except ValueError:
+        return False
 
-        # Verify value
+
+def fill_field(driver: BrowserWrapper, locator: str = "", value="", field_name: str = "", retries: int = 3):
+    """Isi field form (berbasis ID), commit ke Odoo, verifikasi stabil, ulangi jika blank."""
+    page = driver.page
+    value = str(value)
+    logger.info(f"Filling {field_name} field with value: {value}")
+    field = page.locator(f"#{locator}")
+    last_actual, last_error = "", None
+
+    for attempt in range(1, retries + 1):
         try:
-            page.wait_for_function(
-                f"document.getElementById('{locator}')?.value?.includes('{str(value)}')")
-            logger.info(f"{field_name} value entered successfully")
-        except PlaywrightTimeoutError:
-            logger.warning(f"{field_name} field did not reflect the typed value immediately")
-    except PlaywrightTimeoutError:
-        logger.error(f"Could not find {field_name} field")
-        raise
+            field.wait_for(state="visible", timeout=10000)
+            field.scroll_into_view_if_needed()
+            field.click()
+            if attempt == 1:
+                field.fill(value)
+            else:  # percobaan ulang: ketik per karakter agar event Odoo pasti terpicu
+                field.fill("")
+                field.press_sequentially(value, delay=60)
+            field.evaluate("el => el.blur()")   # commit (change) ke Odoo, tanpa bergantung pada klik berikutnya
+
+            # Nilai harus bertahan: baca dua kali, dengan jeda untuk render ulang OWL / onchange
+            first = field.input_value()
+            time.sleep(0.4)
+            last_actual = field.input_value()
+            if _values_match(first, value) and _values_match(last_actual, value):
+                logger.info(f"{field_name} value entered successfully")
+                return
+            logger.warning(f"{field_name}: percobaan {attempt}/{retries}, terbaca '{last_actual}' (diharapkan '{value}')")
+        except PlaywrightError as e:
+            last_error = e
+            logger.warning(f"{field_name}: percobaan {attempt}/{retries} gagal: {str(e).splitlines()[0]}")
+        time.sleep(0.3 * attempt)
+
+    if last_actual.strip():
+        # Ada isi tetapi formatnya beda dari yang diketik (mis. format tanggal/jam lokal Odoo)
+        logger.warning(f"{field_name}: nilai terbaca '{last_actual}' berbeda format dari '{value}', dianggap terisi")
+        return
+    raise FieldFillError(f"Field '{field_name}' ({locator}) tetap blank setelah {retries} percobaan: {last_error}")
+
+
+def verify_fields_filled(driver: BrowserWrapper, fields):
+    """Cek akhir: tidak ada field yang blank (mis. direset onchange Odoo setelah diisi).
+    `fields` = iterable of (locator_id, value, field_name)."""
+    page = driver.page
+    blank = []
+    for locator, _value, name in fields:
+        try:
+            actual = page.locator(f"#{locator}").input_value(timeout=3000)
+        except PlaywrightError:
+            actual = ""
+        if not str(actual).strip():
+            blank.append(name or locator)
+    if blank:
+        raise FieldFillError(f"Field blank setelah pengisian: {blank}")
+
+
+# ---------------------------------------------------------------------------
+# Pemilihan docket (Many2one)
+# ---------------------------------------------------------------------------
+_DROPDOWN_LINK = "li.o-autocomplete--dropdown-item a.ui-menu-item-wrapper"
+_SEARCH_MORE = ("li.o_m2o_dropdown_option_search_more, "
+                "li.o-autocomplete--dropdown-item:has-text('Search More')")
+
+
+def _wait_docket_dropdown(page, docket, timeout_s=10.0, search_more_grace_s=2.0):
+    """Tunggu dropdown selesai dimuat. Return (hasil, locator): exact | none | more | timeout."""
+    exact = page.locator(_DROPDOWN_LINK).filter(has_text=re.compile(rf"^\s*{re.escape(docket)}\s*$"))
+    no_result = page.locator("li.o_m2o_no_result")
+    more = page.locator(_SEARCH_MORE)
+    deadline = time.monotonic() + timeout_s
+    more_seen = None
+    while time.monotonic() < deadline:
+        if exact.count() > 0:
+            return "exact", exact.first
+        if no_result.count() > 0:
+            return "none", None
+        if more.count() > 0:
+            # Bisa jadi daftar lama (sebelum hasil pencarian tiba): beri waktu item persis muncul
+            more_seen = more_seen or time.monotonic()
+            if time.monotonic() - more_seen >= search_more_grace_s:
+                return "more", more.first
+        time.sleep(0.15)
+    return "timeout", None
+
+
+def _pick_from_search_more_modal(page, docket):
+    # Dibatasi ke dalam modal. Selector lama (tr.o_data_row page-wide) bisa mengenai baris
+    # tabel benda_uji_ids di form utama dan merusak isinya.
+    rows = page.locator("div.modal tr.o_data_row")
+    rows.first.wait_for(state="visible", timeout=8000)
+    matching = rows.filter(has_text=docket)
+    row = matching.first if matching.count() > 0 else rows.first
+    row.locator("td.o_data_cell").first.click()
+    rows.first.wait_for(state="hidden", timeout=8000)
+
+
+def select_docket(driver: BrowserWrapper, no_docket, field_id: str = "rel_docket_0", retries: int = 3):
+    """Isi dan PILIH docket dari dropdown Many2one, lalu verifikasi field benar-benar terisi.
+
+    Raise NoRecordFoundException / DuplicateDocketException seperti sebelumnya,
+    dan FieldFillError jika docket tidak berhasil dipilih.
+    """
+    page = driver.page
+    docket = str(no_docket).strip()
+    field = page.locator(f"#{field_id}")
+    last_error = None
+
+    for attempt in range(1, retries + 1):
+        try:
+            field.wait_for(state="visible", timeout=10000)
+            field.scroll_into_view_if_needed()
+            field.click()
+            if attempt == 1:
+                field.fill(docket)
+            else:
+                field.fill("")
+                field.press_sequentially(docket, delay=80)
+
+            outcome, target = _wait_docket_dropdown(page, docket)
+            if outcome == "none":
+                logger.warning(f"No record found for '{docket}'. Skipping to next.")
+                raise NoRecordFoundException(f"No record found for '{docket}'. Skipping to next.")
+            if outcome == "exact":
+                logger.info(f"Found {docket} in autocomplete dropdown")
+                target.click()           # klik item yang COCOK, bukan item pertama (#..._0_0_0)
+            elif outcome == "more":
+                logger.info(f"'{docket}' tidak persis di dropdown, memakai 'Search More...'")
+                target.click()
+                _pick_from_search_more_modal(page, docket)
+            else:
+                raise ValueError("dropdown docket tidak muncul/selesai dimuat")
+
+            handle_duplicate_docket_error(driver)   # raise DuplicateDocketException bila perlu
+
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:       # verifikasi Many2one benar-benar terisi
+                if docket.lower() in field.input_value().lower():
+                    wait_for_loading_overlay_to_disappear(driver)
+                    return
+                time.sleep(0.15)
+            raise ValueError(f"field docket tidak berisi '{docket}' setelah dipilih")
+
+        except (DuplicateDocketException, NoRecordFoundException):
+            raise
+        except (PlaywrightError, ValueError) as e:
+            last_error = e
+            logger.warning(f"Docket '{docket}': percobaan {attempt}/{retries} gagal: {str(e).splitlines()[0]}")
+            time.sleep(0.5 * attempt)
+
+    raise FieldFillError(f"Docket '{docket}' gagal dipilih setelah {retries} percobaan: {last_error}")
 
 
 def select_first_row_in_modal_and_confirm(
@@ -373,31 +534,37 @@ def select_first_row_in_modal_and_confirm(
     raise Exception("Failed selecting row in modal")
 
 
+_DELETE_BTN = "div[name='benda_uji_ids'] td.o_list_record_remove button"
+
+
+def _delete_one(page, which="last"):
+    """Hapus satu baris dan tunggu sampai jumlah tombol benar-benar berkurang."""
+    buttons = page.locator(_DELETE_BTN)
+    before = buttons.count()
+    if before == 0:
+        return False
+    btn = buttons.last if which == "last" else buttons.first
+    btn.scroll_into_view_if_needed()
+    btn.click()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if page.locator(_DELETE_BTN).count() < before:
+            return True
+        time.sleep(0.1)
+    raise PlaywrightTimeoutError("baris tidak berkurang setelah klik hapus")
+
+
 def quick_delete_all(driver: BrowserWrapper):
-    """Delete all rows by clicking delete buttons."""
+    """Delete all rows of benda_uji_ids by clicking delete buttons."""
     page = driver.page
     deleted_count = 0
     try:
-        while True:
-            delete_buttons = page.locator("td.o_list_record_remove.text-center > button")
-            if delete_buttons.count() == 0:
-                break
-            first_button = delete_buttons.first
-            try:
-                first_button.scroll_into_view_if_needed()
-                time.sleep(0.1)
-                first_button.click()
-                deleted_count += 1
-                time.sleep(0.2)
-            except Exception as e:
-                logger.error(f"Failed to click delete button: {e}")
-                break
-
+        while _delete_one(page, "first"):
+            deleted_count += 1
         logger.info(f"Quick delete: {deleted_count} rows deleted!")
-        return deleted_count
     except Exception as e:
         logger.error(f"Error in quick_delete_all: {e}")
-        return deleted_count
+    return deleted_count
 
 
 def quick_delete_excess_rows(driver: BrowserWrapper, rows_to_delete: int):
@@ -405,23 +572,11 @@ def quick_delete_excess_rows(driver: BrowserWrapper, rows_to_delete: int):
     page = driver.page
     deleted_count = 0
     try:
-        for i in range(rows_to_delete):
-            delete_buttons = page.locator("td.o_list_record_remove.text-center > button")
-            if delete_buttons.count() == 0:
+        for _ in range(rows_to_delete):
+            if not _delete_one(page, "last"):
                 break
-            last_button = delete_buttons.last
-            try:
-                last_button.scroll_into_view_if_needed()
-                time.sleep(0.1)
-                last_button.click()
-                deleted_count += 1
-                time.sleep(0.2)
-            except Exception as e:
-                logger.error(f"Failed to click delete button: {e}")
-                break
-
+            deleted_count += 1
         logger.info(f"Quick delete excess: {deleted_count} rows deleted from bottom!")
-        return deleted_count
     except Exception as e:
         logger.error(f"Error in quick_delete_excess_rows: {e}")
-        return deleted_count
+    return deleted_count
