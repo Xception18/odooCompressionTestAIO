@@ -1,4 +1,35 @@
 {
+  "Class P-1": {
+    "umur_7": {
+      "min": 31.1,
+      "max": 33.5
+    },
+    "umur_28": {
+      "initial": {
+        "min": 35.9,
+        "max": 38.1
+      },
+      "mean": 37.0,
+      "same_docket_adjust_up": {
+        "min": -1.0,
+        "max": 1.0
+      },
+      "same_docket_adjust_down": {
+        "min": 1.0,
+        "max": -1.0
+      },
+      "diff_docket_adjust_up": {
+        "min": -1.0,
+        "max": 1.0
+      },
+      "diff_docket_adjust_down": {
+        "min": 1.0,
+        "max": -1.0
+      },
+      "range_min": 35.9,
+      "range_max": 38.1
+    }
+  },
   "Fs-38": {
     "umur_7": {
       "min": 23.01,

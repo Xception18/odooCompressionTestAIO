@@ -390,7 +390,7 @@ def data_to_input(driver: BrowserWrapper, no_urut, row_data, is_first_row=False,
     else:
         rencana_umur_test = "7" if no_urut in [1, 2] else "28"
 
-    bentuk_benda_uji = "Beam 15 x 15 x 60 cm" if any(m in _mutu_benda_uji for m in ["Fs-35", "Fs-38", "Fs-41", "Fs-45"]) else "Silinder 15 x 30 cm"
+    bentuk_benda_uji = "Beam 15 x 15 x 60 cm" if any(m in _mutu_benda_uji for m in ["Class P-1 NFA", "Fs-35", "Fs-38", "Fs-41", "Fs-45"]) else "Silinder 15 x 30 cm"
     logger.info(f"Input Row {no_urut} on data table...")
     wait_for_loading_overlay_to_disappear(driver)
 
