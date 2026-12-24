@@ -30,9 +30,9 @@ def generate_random_yield():
     return str(round(random.uniform(0.97, 0.99), 2))
 
 def calculate_jam_sample(base_time):
-    """Calculate jam sample by adding 1:10 to 1:50 hours to base time"""
+    """Calculate jam sample by adding 1:02 to 1:42 hours to base time"""
     try:
-        additional_minutes = random.randint(65, 90)
+        additional_minutes = random.randint(62, 102)
         str_val = str(base_time).strip()
         
         # Check if base_time contains date (format: 'DD/MM/YYYY HH:MM:SS' or 'YYYY-MM-DD HH:MM:SS')
