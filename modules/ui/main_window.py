@@ -23,7 +23,7 @@ import configparser
 # pyrefly: ignore[missing-import]
 import xlwings as xw
 # pyrefly: ignore[missing-import]
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from tkinter import filedialog
 
 # Import other necessary modules
@@ -1153,14 +1153,14 @@ class ExcelProcessorGUI:
         try:
             self.update_status("Uploading to database...")
             self.upload_to_database_files()
+            self.update_status("Database upload completed!")
+            messagebox.showinfo("Success", "Data uploaded to database successfully!")
         except Exception as e:
             self.logger.error(f"Error uploading to database: {str(e)}")
             self.update_status("Database upload failed!")
             messagebox.showerror("Error", f"Database upload failed: {str(e)}")
         finally:
             self.enable_buttons()
-            self.update_status("Database upload completed!")
-            messagebox.showinfo("Success", "Data uploaded to database successfully!")
 
     def copy_excel_data(self):
         """Copy data from source Excel to target Excel"""
@@ -1253,17 +1253,23 @@ class ExcelProcessorGUI:
 
     def update_idpengujian(self):
         """Update idpengujian in pengujian sheet"""
-        csv_files = glob.glob(os.path.join(self.output_dir.get(), "*.csv"))
-        if csv_files:
-            latest_csv = max(csv_files, key=os.path.getctime)
-            df_latest = pd.read_csv(latest_csv, sep=';', decimal=',', encoding='utf-8-sig')
-            if 'idpengujian' in df_latest.columns and not df_latest['idpengujian'].empty:
-                last_id = pd.to_numeric(df_latest['idpengujian'], errors='coerce').dropna().astype(int).max()
-                next_id = last_id + 1
-            else:
-                next_id = 1
-        else:
-            next_id = 1
+        # Batas atas (eksklusif): ID >= BATAS_ID diabaikan
+        BATAS_ID = 100000012
+
+        engine = create_engine(f'postgresql+psycopg2://{self.db_user.get()}:{self.db_password.get()}@{self.db_host.get()}:{self.db_port.get()}/{self.db_name.get()}')
+        try:
+            nama_tabel = engine.dialect.identifier_preparer.quote(self.table_name.get())
+            query = text(
+                f"SELECT COALESCE(MAX(idpengujian), 0) + 1 FROM {nama_tabel} "
+                "WHERE idpengujian < :batas"
+            )
+            with engine.connect() as connection:
+                next_id = connection.execute(query, {"batas": BATAS_ID}).scalar_one()
+        finally:
+            engine.dispose()
+
+        if next_id >= BATAS_ID:
+            raise ValueError(f"idpengujian sudah mencapai batas {BATAS_ID}")
 
         # Update idpengujian value in pengujian sheet
         wb_pengujian = openpyxl.load_workbook(self.file_excel_2.get())
@@ -1378,7 +1384,9 @@ class ExcelProcessorGUI:
         df = df[~((df.iloc[:, 3] == 0) & (df.iloc[:, 4] == 0) & (df.iloc[:, 5] == 0))]
 
         # Convert date column to datetime
+        df['tgluji'] = pd.to_datetime(df['tgluji'], errors='coerce')
         df['tglrencanauji'] = pd.to_datetime(df['tglrencanauji'], errors='coerce')
+        df['tglbendauji'] = pd.to_datetime(df['tglbendauji'], errors='coerce')
 
         # Create output directory
         os.makedirs(self.output_dir.get(), exist_ok=True)
@@ -1427,8 +1435,7 @@ class ExcelProcessorGUI:
         csv_file = os.path.join(self.output_dir.get(), f'{today}.csv')
 
         if not os.path.isfile(csv_file):
-            self.logger.error(f"File {csv_file} does not exist.")
-            return
+            raise FileNotFoundError(f"CSV file not found: '{csv_file}'")
 
         # Create database connection
         engine = create_engine(f'postgresql+psycopg2://{self.db_user.get()}:{self.db_password.get()}@{self.db_host.get()}:{self.db_port.get()}/{self.db_name.get()}')
@@ -1452,12 +1459,12 @@ class ExcelProcessorGUI:
         except Exception as e:
             # Some DB exceptions (like SQLAlchemy DBAPIError) expose an 'orig' with pgcode.
             # Access it safely to avoid static type errors on generic Exception.
-            orig = getattr(e, 'orig', None)
+            # pandas versi baru membungkus error SQLAlchemy di __cause__
+            orig = getattr(e, 'orig', None) or getattr(e.__cause__, 'orig', None)
             pgcode = getattr(orig, 'pgcode', None)
             if pgcode == '23505':
-                self.logger.error("Upload failed: DUPLICATE DATA DETECTED")
-            else:
-                self.logger.error(f"Upload error: {e}")
+                raise RuntimeError("DUPLICATE DATA DETECTED") from e
+            raise
 
     def upload_to_database_files(self):
         """Upload CSV data to PostgreSQL database"""
@@ -1466,8 +1473,7 @@ class ExcelProcessorGUI:
         csv_file_name = os.path.basename(csv_file)
 
         if not os.path.isfile(csv_file):
-            self.logger.error(f"File {csv_file} does not exist.")
-            return
+            raise FileNotFoundError(f"CSV file not found: '{csv_file}'")
 
         # Create database connection
         engine = create_engine(f'postgresql+psycopg2://{self.db_user.get()}:{self.db_password.get()}@{self.db_host.get()}:{self.db_port.get()}/{self.db_name.get()}')
@@ -1489,13 +1495,13 @@ class ExcelProcessorGUI:
                 self.logger.error(f"Failed to display uploaded data: {e}")
 
         except Exception as e:
-            orig = getattr(e, 'orig', None)
+            # pandas versi baru membungkus error SQLAlchemy di __cause__
+            orig = getattr(e, 'orig', None) or getattr(e.__cause__, 'orig', None)
             pgcode = getattr(orig, 'pgcode', None)
             if pgcode == '23505':
                 self.logger.info(f"Failed data: {csv_file_name}")
-                self.logger.error("Upload failed: DUPLICATE DATA DETECTED")
-            else:
-                self.logger.error(f"Upload error: {e}")
+                raise RuntimeError("DUPLICATE DATA DETECTED") from e
+            raise
 
     def toggle_sync(self):
         """Toggle ODOO sync daemon on/off"""
